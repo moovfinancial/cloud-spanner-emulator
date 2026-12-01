@@ -34,8 +34,7 @@ absl::Time NowMicros() {
 
 }  // namespace
 
-Clock::Clock()
-    : last_system_time_(NowMicros()), last_dispensed_time_(last_system_time_) {}
+Clock::Clock() : last_dispensed_time_(NowMicros()) {}
 
 absl::Time Clock::Now() {
   absl::MutexLock lock(mu_);
@@ -45,7 +44,6 @@ absl::Time Clock::Now() {
   // system time to the last value instead keeps every such step for good, and
   // a strong read waits for the system clock to reach its read timestamp.
   absl::Time now = NowMicros();
-  last_system_time_ = now;
   last_dispensed_time_ =
       std::max(now, last_dispensed_time_ + absl::Microseconds(1));
 

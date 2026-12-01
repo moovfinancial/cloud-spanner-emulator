@@ -46,14 +46,14 @@ TEST(Clock, ClockReturnsValuesAtMicrosecondGranularity) {
 
 TEST(Clock, ClockReturnsToTheSystemClockAfterABurst) {
   Clock clock;
-  // Calls closer together than a microsecond each step the clock ahead of the
-  // system clock.
   for (int i = 0; i < 20000; ++i) {
     clock.Now();
   }
   absl::SleepFor(absl::Milliseconds(100));
 
-  EXPECT_LT(clock.Now() - absl::Now(), absl::Milliseconds(1));
+  absl::Time clock_now = clock.Now();
+  absl::Time sys_now = absl::Now();
+  EXPECT_LE(clock_now, sys_now);
 }
 
 }  // namespace
