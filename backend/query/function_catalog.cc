@@ -597,8 +597,8 @@ FunctionCatalog::GetSharedBuiltInCatalog(
 
     Pair() {
       auto build = [](database_api::DatabaseDialect d) {
-        // Construct a temporary catalog with a custom sentinel name so it
-        // populates all built-in functions locally, then steal its maps.
+        // Use the private dialect constructor so built-ins are populated
+        // locally without recursing into `GetSharedBuiltInCatalog`.
         FunctionCatalog builder(SharedBuiltInTypeFactory(),
                                 kCloudSpannerEmulatorFunctionCatalogName,
                                 /*schema=*/nullptr,
@@ -606,11 +606,8 @@ FunctionCatalog::GetSharedBuiltInCatalog(
         SharedBuiltInCatalog base;
         base.functions = std::move(builder.functions_);
         base.table_valued_functions = std::move(builder.table_valued_functions_);
-        // Remove the 8 per-database schema-dependent functions so each
-        // FunctionCatalog instance supplies its own without overlap.
-        base.functions.erase(kGetInternalSequenceStateFunctionName);
-        base.functions.erase(kGetTableColumnIdentityStateFunctionName);
-        base.functions.erase(kGetNextSequenceValueFunctionName);
+        // Drop the PG functions that `AddPGLambdaFunctions` overrides per
+        // database so `GetFunctions` never sees duplicates.
         base.functions.erase(postgres_translator::kPGToCharFunctionName);
         base.functions.erase(postgres_translator::kPGExtractFunctionName);
         base.functions.erase(
@@ -653,6 +650,9 @@ FunctionCatalog::FunctionCatalog(googlesql::TypeFactory* type_factory,
     return;
   }
   // Custom catalog name (used by some PG unit tests): build locally.
+  auto dialect = schema != nullptr
+                     ? schema->dialect()
+                     : database_api::DatabaseDialect::GOOGLE_STANDARD_SQL;
   AddGoogleSQLBuiltInFunctions(type_factory);
   AddStaticSpannerFunctions();
   AddSchemaDependentSpannerFunctions();
@@ -661,7 +661,7 @@ FunctionCatalog::FunctionCatalog(googlesql::TypeFactory* type_factory,
   AddMlFunctions(type_factory);
   AddSpannerPGFunctions();
   AddPGLambdaFunctions();
-  AddSearchFunctions(type_factory);
+  AddSearchFunctions(type_factory, dialect);
   AddMockGraphAlgoFunctions(table_valued_functions_);
 }
 
@@ -679,11 +679,7 @@ FunctionCatalog::FunctionCatalog(googlesql::TypeFactory* type_factory,
   AddFunctionAliases();
   AddMlFunctions(type_factory);
   AddSpannerPGFunctions();
-  auto search_functions =
-      query::search::GetSearchFunctions(type_factory, catalog_name_, dialect);
-  for (auto& [name, function] : search_functions) {
-    functions_.emplace(name, std::move(function));
-  }
+  AddSearchFunctions(type_factory, dialect);
   AddMockGraphAlgoFunctions(table_valued_functions_);
 }
 
@@ -692,8 +688,14 @@ void FunctionCatalog::SetLatestSchema(const backend::Schema* schema) {
     column_expression_analyses_.Clear();
   }
   latest_schema_ = schema;
-  if (shared_base_ != nullptr && schema != nullptr) {
-    shared_base_ = GetSharedBuiltInCatalog(schema->dialect());
+  if (shared_base_ != nullptr) {
+    auto dialect = schema != nullptr
+                       ? schema->dialect()
+                       : database_api::DatabaseDialect::GOOGLE_STANDARD_SQL;
+    const SharedBuiltInCatalog* next = GetSharedBuiltInCatalog(dialect);
+    if (next != shared_base_) {
+      shared_base_ = next;
+    }
   }
 }
 
@@ -797,12 +799,9 @@ void FunctionCatalog::AddMlFunctions(googlesql::TypeFactory* type_factory) {
   }
 }
 
-void FunctionCatalog::AddSearchFunctions(googlesql::TypeFactory* type_factory) {
-  auto dialect = database_api::DatabaseDialect::GOOGLE_STANDARD_SQL;
-  if (latest_schema_ != nullptr) {
-    dialect = latest_schema_->dialect();
-  }
-
+void FunctionCatalog::AddSearchFunctions(
+    googlesql::TypeFactory* type_factory,
+    database_api::DatabaseDialect dialect) {
   auto search_functions =
       query::search::GetSearchFunctions(type_factory, catalog_name_, dialect);
 

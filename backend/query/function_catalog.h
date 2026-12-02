@@ -51,6 +51,11 @@ class FunctionCatalog {
  public:
   // catalog_name allows tests to override the catalog name.
   // Overriding the catalog name is required for some PG dialect testing.
+  // Constructs a function catalog. When `catalog_name` is
+  // `kCloudSpannerEmulatorFunctionCatalogName` (the default), immutable
+  // built-in, ML, PG, and search functions (along with their parameter types)
+  // are shared from a process-wide base catalog rather than built with
+  // `type_factory`; only schema-dependent functions are created per instance.
   explicit FunctionCatalog(googlesql::TypeFactory* type_factory,
                            const std::string& catalog_name =
                                kCloudSpannerEmulatorFunctionCatalogName,
@@ -93,7 +98,8 @@ class FunctionCatalog {
   bool enable_analysis_cache_ = true;
   mutable ColumnExpressionAnalysisCache column_expression_analyses_;
   void AddMlFunctions(googlesql::TypeFactory* type_factory);
-  void AddSearchFunctions(googlesql::TypeFactory* type_factory);
+  void AddSearchFunctions(googlesql::TypeFactory* type_factory,
+                          database_api::DatabaseDialect dialect);
 
   void AddSpannerPGFunctions();
   void AddFunctionAliases();
@@ -123,7 +129,8 @@ class FunctionCatalog {
       const std::string& catalog_name);
 
   // Immutable process-wide built-in functions shared across all databases using
-  // the default catalog name. Null only when a custom catalog_name is used.
+  // the default catalog name. Null when a custom catalog_name is used or while
+  // constructing the shared base via the private dialect constructor.
   const SharedBuiltInCatalog* shared_base_ = nullptr;
   CaseInsensitiveStringMap<std::unique_ptr<googlesql::Function>> functions_;
   CaseInsensitiveStringMap<std::unique_ptr<googlesql::TableValuedFunction>>

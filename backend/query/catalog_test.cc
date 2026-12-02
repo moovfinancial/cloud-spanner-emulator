@@ -966,6 +966,61 @@ TEST_F(CatalogTest, PgCatalogTables) {
   EXPECT_EQ(table->FullName(), "pg_catalog.pg_tables");
 }
 
+TEST(FunctionCatalogEquivalenceTest, SharedCatalogMatchesLocalBuild) {
+  for (database_api::DatabaseDialect dialect :
+       {database_api::DatabaseDialect::GOOGLE_STANDARD_SQL,
+        database_api::DatabaseDialect::POSTGRESQL}) {
+    googlesql::TypeFactory type_factory;
+    std::unique_ptr<const Schema> schema =
+        test::CreateSchemaWithOneTable(&type_factory, dialect);
+
+    FunctionCatalog shared(&type_factory,
+                           kCloudSpannerEmulatorFunctionCatalogName,
+                           schema.get());
+    FunctionCatalog local(&type_factory, "CustomTestCatalog", schema.get());
+
+    absl::flat_hash_set<const googlesql::Function*> shared_fns;
+    absl::flat_hash_set<const googlesql::Function*> local_fns;
+    shared.GetFunctions(&shared_fns);
+    local.GetFunctions(&local_fns);
+    EXPECT_EQ(shared_fns.size(), local_fns.size());
+
+    // Compare function name counts (aliases such as power->pow share Name()).
+    absl::flat_hash_map<std::string, int> shared_counts;
+    for (const googlesql::Function* fn : shared_fns) {
+      ++shared_counts[fn->Name()];
+    }
+    absl::flat_hash_map<std::string, int> local_counts;
+    for (const googlesql::Function* fn : local_fns) {
+      ++local_counts[fn->Name()];
+    }
+    EXPECT_EQ(shared_counts, local_counts);
+
+    for (const std::string& name :
+         {"pow", "power", "substr", "safe_to_json", "bit_reverse",
+          "get_next_sequence_value", "get_internal_sequence_state",
+          "get_table_column_identity_state", "pg.to_char", "pg.extract",
+          "pg.cast_to_timestamp", "pg.cast_to_string", "pg.date_trunc"}) {
+      const googlesql::Function* shared_fn = nullptr;
+      const googlesql::Function* local_fn = nullptr;
+      shared.GetFunction(name, &shared_fn);
+      local.GetFunction(name, &local_fn);
+      ASSERT_NE(shared_fn, nullptr) << name;
+      ASSERT_NE(local_fn, nullptr) << name;
+      EXPECT_EQ(shared_fn->Name(), local_fn->Name()) << name;
+      EXPECT_EQ(shared_fn->NumSignatures(), local_fn->NumSignatures()) << name;
+    }
+
+    const googlesql::TableValuedFunction* shared_tvf = nullptr;
+    const googlesql::TableValuedFunction* local_tvf = nullptr;
+    shared.GetTableValuedFunction("ml.predict", &shared_tvf);
+    local.GetTableValuedFunction("ml.predict", &local_tvf);
+    ASSERT_NE(shared_tvf, nullptr);
+    ASSERT_NE(local_tvf, nullptr);
+    EXPECT_EQ(shared_tvf->FullName(), local_tvf->FullName());
+  }
+}
+
 }  // namespace
 }  // namespace backend
 }  // namespace emulator

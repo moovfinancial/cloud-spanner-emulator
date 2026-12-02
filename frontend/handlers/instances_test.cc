@@ -38,7 +38,9 @@ namespace frontend {
 
 namespace {
 
+namespace database_api = ::google::spanner::admin::database::v1;
 namespace instance_api = ::google::spanner::admin::instance::v1;
+namespace spanner_api = ::google::spanner::v1;
 
 using ::google::spanner::emulator::test::EqualsProto;
 using ::google::spanner::emulator::test::proto::Partially;
@@ -291,6 +293,56 @@ TEST_F(InstanceApiTest, DeleteInstanceDeletesOperations) {
   // The operation that tracked the instance creation is deleted along with the
   // instance.
   EXPECT_THAT(GetOperation(operation.name(), &operation),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST_F(InstanceApiTest, DeleteInstancePurgesMultiplexedTransactions) {
+  GOOGLESQL_ASSERT_OK(CreateInstance(test_instance_name_));
+  std::string database_uri = MakeDatabaseUri(test_instance_uri_, "mux_inst_db");
+  database_api::CreateDatabaseRequest create_db_req;
+  create_db_req.set_parent(test_instance_uri_);
+  create_db_req.set_create_statement("CREATE DATABASE `mux_inst_db`");
+  longrunning::Operation create_db_op;
+  grpc::ClientContext create_db_ctx;
+  GOOGLESQL_ASSERT_OK(test_env()->database_admin_client()->CreateDatabase(
+      &create_db_ctx, create_db_req, &create_db_op));
+  GOOGLESQL_ASSERT_OK(WaitForOperation(create_db_op.name(), &create_db_op));
+
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      std::string mux_session,
+      CreateTestSession(/*multiplexed=*/true, database_uri));
+  spanner_api::BeginTransactionRequest begin_req = PARSE_TEXT_PROTO(R"pb(
+    options { read_write {} }
+  )pb");
+  begin_req.set_session(mux_session);
+  spanner_api::Transaction begin_resp;
+  GOOGLESQL_ASSERT_OK(BeginTransaction(begin_req, &begin_resp));
+  ASSERT_FALSE(begin_resp.id().empty());
+
+  instance_api::DeleteInstanceRequest del_req;
+  del_req.set_name(test_instance_uri_);
+  protobuf::Empty del_resp;
+  grpc::ClientContext del_ctx;
+  GOOGLESQL_ASSERT_OK(test_env()->instance_admin_client()->DeleteInstance(
+      &del_ctx, del_req, &del_resp));
+
+  // Recreate the instance and database with the same URI and confirm the old
+  // multiplexed transaction ID is gone.
+  GOOGLESQL_ASSERT_OK(CreateInstance(test_instance_name_));
+  longrunning::Operation recreate_db_op;
+  grpc::ClientContext recreate_db_ctx;
+  GOOGLESQL_ASSERT_OK(test_env()->database_admin_client()->CreateDatabase(
+      &recreate_db_ctx, create_db_req, &recreate_db_op));
+  GOOGLESQL_ASSERT_OK(WaitForOperation(recreate_db_op.name(), &recreate_db_op));
+
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      std::string new_mux_session,
+      CreateTestSession(/*multiplexed=*/true, database_uri));
+  spanner_api::CommitRequest commit_req;
+  commit_req.set_session(new_mux_session);
+  commit_req.set_transaction_id(begin_resp.id());
+  spanner_api::CommitResponse commit_resp;
+  EXPECT_THAT(Commit(commit_req, &commit_resp),
               StatusIs(absl::StatusCode::kNotFound));
 }
 

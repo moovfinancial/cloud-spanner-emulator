@@ -260,9 +260,9 @@ absl::Status DropDatabase(RequestContext* ctx,
                    GetInstance(ctx, MakeInstanceUri(project_id, instance_id)));
 
   // Clean up resources associated with the database.
-  // Every session and multiplexed-session transaction goes before the database
-  // is destroyed: expired sessions hold shared_ptr<Database>, and multiplexed
-  // transactions hold raw pointers into the backend database.
+  // Every session goes, including those idle past their expiry (which
+  // ListSessions leaves out), and retained multiplexed-session transactions
+  // are purged instead of waiting for their five-minute staleness TTL.
   auto maybe_database =
       ctx->env()->database_manager()->GetDatabase(request->database());
   if (maybe_database.ok()) {

@@ -650,6 +650,38 @@ TEST_F(DatabaseApiTest, CreateSameNameSequencesInTwoDatabases) {
   }
 }
 
+TEST_F(DatabaseApiTest, DropDatabasePurgesMultiplexedTransactions) {
+  std::string database_uri = MakeDatabaseUri(test_instance_uri_, "mux_drop_db");
+  GOOGLESQL_ASSERT_OK(CreateDatabase(test_instance_uri_, "mux_drop_db", {}));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      std::string mux_session,
+      CreateTestSession(/*multiplexed=*/true, database_uri));
+
+  spanner_api::BeginTransactionRequest begin_req = PARSE_TEXT_PROTO(R"pb(
+    options { read_write {} }
+  )pb");
+  begin_req.set_session(mux_session);
+  spanner_api::Transaction begin_resp;
+  GOOGLESQL_ASSERT_OK(BeginTransaction(begin_req, &begin_resp));
+  ASSERT_FALSE(begin_resp.id().empty());
+
+  GOOGLESQL_ASSERT_OK(DropDatabase(database_uri));
+
+  // Recreate the database with the same URI and verify the previous
+  // multiplexed transaction ID was purged rather than retained.
+  GOOGLESQL_ASSERT_OK(CreateDatabase(test_instance_uri_, "mux_drop_db", {}));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      std::string new_mux_session,
+      CreateTestSession(/*multiplexed=*/true, database_uri));
+
+  spanner_api::CommitRequest commit_req;
+  commit_req.set_session(new_mux_session);
+  commit_req.set_transaction_id(begin_resp.id());
+  spanner_api::CommitResponse commit_resp;
+  EXPECT_THAT(Commit(commit_req, &commit_resp),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
 }  // namespace
 
 }  // namespace frontend

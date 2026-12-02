@@ -75,6 +75,8 @@ MultiplexedSessionTransactionManager::GetCurrentTransactionOnMultiplexedSession(
 
 void MultiplexedSessionTransactionManager::DeleteTransactionsOfDatabase(
     const std::string& database_uri) {
+  // Destroy the transactions after releasing `mu_` so their destructors do not
+  // run while holding the manager lock.
   std::vector<std::shared_ptr<Transaction>> deleted;
   {
     absl::MutexLock lock(mu_);
