@@ -573,65 +573,65 @@ std::unique_ptr<googlesql::Function> SecureContextFunction(
 }
 }  // namespace
 
+struct FunctionCatalog::SharedBuiltInCatalog {
+  CaseInsensitiveStringMap<std::unique_ptr<googlesql::Function>> functions;
+  CaseInsensitiveStringMap<std::unique_ptr<googlesql::TableValuedFunction>>
+      table_valued_functions;
+};
+
 namespace {
 
-// Cap idle pooled catalogs to avoid holding unbounded FunctionCatalog copies
-// after bursts of concurrent DDL validations. Pooled catalogs are used only by
-// stack-local AnalyzerOutput objects during DDL validation/backfill and share
-// the process-wide PooledCatalogTypeFactory, so deleting excess catalogs on
-// return does not dangle any schema types or expressions.
-constexpr size_t kMaxPooledCatalogs = 4;
-
-absl::Mutex pooled_catalogs_mu(absl::kConstInit);
-
-std::vector<FunctionCatalog*>& PooledCatalogs() {
-  static auto* catalogs = new std::vector<FunctionCatalog*>();
-  return *catalogs;
-}
-
-googlesql::TypeFactory* PooledCatalogTypeFactory() {
+googlesql::TypeFactory* SharedBuiltInTypeFactory() {
   static auto* type_factory = new googlesql::TypeFactory();
   return type_factory;
 }
 
 }  // namespace
 
-PooledFunctionCatalog::PooledFunctionCatalog(
-    const backend::Schema* latest_schema) {
-  catalog_ = nullptr;
-  {
-    absl::MutexLock lock(pooled_catalogs_mu);
-    if (!PooledCatalogs().empty()) {
-      catalog_ = PooledCatalogs().back();
-      PooledCatalogs().pop_back();
+const FunctionCatalog::SharedBuiltInCatalog*
+FunctionCatalog::GetSharedBuiltInCatalog(
+    database_api::DatabaseDialect dialect) {
+  struct Pair {
+    SharedBuiltInCatalog gsql;
+    SharedBuiltInCatalog pg;
+
+    Pair() {
+      auto build = [](database_api::DatabaseDialect d) {
+        // Use the private dialect constructor so built-ins are populated
+        // locally without recursing into `GetSharedBuiltInCatalog`.
+        FunctionCatalog builder(SharedBuiltInTypeFactory(),
+                                kCloudSpannerEmulatorFunctionCatalogName,
+                                /*schema=*/nullptr,
+                                /*enable_analysis_cache=*/false, d);
+        SharedBuiltInCatalog base;
+        base.functions = std::move(builder.functions_);
+        base.table_valued_functions = std::move(builder.table_valued_functions_);
+        // Drop the PG functions that `AddPGLambdaFunctions` overrides per
+        // database so `GetFunctions` never sees duplicates.
+        base.functions.erase(postgres_translator::kPGToCharFunctionName);
+        base.functions.erase(postgres_translator::kPGExtractFunctionName);
+        base.functions.erase(
+            postgres_translator::kPGCastToTimestampFunctionName);
+        base.functions.erase(
+            postgres_translator::kPGCastToStringFunctionName);
+        base.functions.erase(
+            postgres_translator::kPGTimestamptzTruncFunctionName);
+        return base;
+      };
+      gsql = build(database_api::DatabaseDialect::GOOGLE_STANDARD_SQL);
+      pg = build(database_api::DatabaseDialect::POSTGRESQL);
     }
-  }
-  if (catalog_ == nullptr) {
-    // Pooled catalogs are shared across schemas and databases during DDL
-    // validation; caching per-column AnalyzerOutputs here would leak ASTs
-    // globally because every DDL statement allocates fresh Column pointers.
-    catalog_ = new FunctionCatalog(PooledCatalogTypeFactory(),
-                                   kCloudSpannerEmulatorFunctionCatalogName,
-                                   /*schema=*/nullptr,
-                                   /*enable_analysis_cache=*/false);
-  }
-  catalog_->SetLatestSchema(latest_schema);
+  };
+  static const Pair* pair = new Pair();
+  return dialect == database_api::DatabaseDialect::POSTGRESQL ? &pair->pg
+                                                            : &pair->gsql;
 }
 
-PooledFunctionCatalog::~PooledFunctionCatalog() {
-  catalog_->SetLatestSchema(nullptr);
-  bool keep = false;
-  {
-    absl::MutexLock lock(pooled_catalogs_mu);
-    if (PooledCatalogs().size() < kMaxPooledCatalogs) {
-      PooledCatalogs().push_back(catalog_);
-      keep = true;
-    }
-  }
-  if (!keep) {
-    delete catalog_;
-  }
-}
+PooledFunctionCatalog::PooledFunctionCatalog(
+    const backend::Schema* latest_schema)
+    : catalog_(SharedBuiltInTypeFactory(),
+               kCloudSpannerEmulatorFunctionCatalogName, latest_schema,
+               /*enable_analysis_cache=*/false) {}
 
 FunctionCatalog::FunctionCatalog(googlesql::TypeFactory* type_factory,
                                  const std::string& catalog_name,
@@ -640,18 +640,63 @@ FunctionCatalog::FunctionCatalog(googlesql::TypeFactory* type_factory,
     : enable_analysis_cache_(enable_analysis_cache),
       catalog_name_(catalog_name),
       latest_schema_(schema) {
-  // Add the subset of GoogleSQL built-in functions supported by Cloud Spanner.
+  if (catalog_name_ == kCloudSpannerEmulatorFunctionCatalogName) {
+    auto dialect = schema != nullptr
+                       ? schema->dialect()
+                       : database_api::DatabaseDialect::GOOGLE_STANDARD_SQL;
+    shared_base_ = GetSharedBuiltInCatalog(dialect);
+    AddSchemaDependentSpannerFunctions();
+    AddPGLambdaFunctions();
+    return;
+  }
+  // Custom catalog name (used by some PG unit tests): build locally.
+  auto dialect = schema != nullptr
+                     ? schema->dialect()
+                     : database_api::DatabaseDialect::GOOGLE_STANDARD_SQL;
   AddGoogleSQLBuiltInFunctions(type_factory);
-  // Add Cloud Spanner specific functions.
-  AddSpannerFunctions();
+  AddStaticSpannerFunctions();
+  AddSchemaDependentSpannerFunctions();
   AddGraphSafeToJsonSignatures();
-  // Add aliases for the functions.
   AddFunctionAliases();
   AddMlFunctions(type_factory);
   AddSpannerPGFunctions();
   AddPGLambdaFunctions();
-  AddSearchFunctions(type_factory);
+  AddSearchFunctions(type_factory, dialect);
   AddMockGraphAlgoFunctions(table_valued_functions_);
+}
+
+FunctionCatalog::FunctionCatalog(googlesql::TypeFactory* type_factory,
+                                 const std::string& catalog_name,
+                                 const backend::Schema* schema,
+                                 bool enable_analysis_cache,
+                                 database_api::DatabaseDialect dialect)
+    : enable_analysis_cache_(enable_analysis_cache),
+      catalog_name_(catalog_name),
+      latest_schema_(schema) {
+  AddGoogleSQLBuiltInFunctions(type_factory);
+  AddStaticSpannerFunctions();
+  AddGraphSafeToJsonSignatures();
+  AddFunctionAliases();
+  AddMlFunctions(type_factory);
+  AddSpannerPGFunctions();
+  AddSearchFunctions(type_factory, dialect);
+  AddMockGraphAlgoFunctions(table_valued_functions_);
+}
+
+void FunctionCatalog::SetLatestSchema(const backend::Schema* schema) {
+  if (schema != latest_schema_) {
+    column_expression_analyses_.Clear();
+  }
+  latest_schema_ = schema;
+  if (shared_base_ != nullptr) {
+    auto dialect = schema != nullptr
+                       ? schema->dialect()
+                       : database_api::DatabaseDialect::GOOGLE_STANDARD_SQL;
+    const SharedBuiltInCatalog* next = GetSharedBuiltInCatalog(dialect);
+    if (next != shared_base_) {
+      shared_base_ = next;
+    }
+  }
 }
 
 void FunctionCatalog::AddGoogleSQLBuiltInFunctions(
@@ -677,7 +722,7 @@ void FunctionCatalog::AddGoogleSQLBuiltInFunctions(
   }
 }
 
-void FunctionCatalog::AddSpannerFunctions() {
+void FunctionCatalog::AddStaticSpannerFunctions() {
   // Add pending commit timestamp function to the list of known functions.
   auto pending_commit_ts_func = PendingCommitTimestampFunction(catalog_name_);
   functions_[pending_commit_ts_func->Name()] =
@@ -685,7 +730,9 @@ void FunctionCatalog::AddSpannerFunctions() {
 
   auto bit_reverse_func = BitReverseFunction(catalog_name_);
   functions_[bit_reverse_func->Name()] = std::move(bit_reverse_func);
+}
 
+void FunctionCatalog::AddSchemaDependentSpannerFunctions() {
   auto get_internal_sequence_state_func =
       GetInternalSequenceStateFunction(catalog_name_);
   functions_[get_internal_sequence_state_func->Name()] =
@@ -752,12 +799,9 @@ void FunctionCatalog::AddMlFunctions(googlesql::TypeFactory* type_factory) {
   }
 }
 
-void FunctionCatalog::AddSearchFunctions(googlesql::TypeFactory* type_factory) {
-  auto dialect = database_api::DatabaseDialect::GOOGLE_STANDARD_SQL;
-  if (latest_schema_ != nullptr) {
-    dialect = latest_schema_->dialect();
-  }
-
+void FunctionCatalog::AddSearchFunctions(
+    googlesql::TypeFactory* type_factory,
+    database_api::DatabaseDialect dialect) {
   auto search_functions =
       query::search::GetSearchFunctions(type_factory, catalog_name_, dialect);
 
@@ -808,8 +852,18 @@ void FunctionCatalog::AddSpannerPGFunctions() {
 void FunctionCatalog::GetFunction(const std::string& name,
                                   const googlesql::Function** output) const {
   auto function_iter = functions_.find(name);
-  *output =
-      function_iter == functions_.end() ? nullptr : function_iter->second.get();
+  if (function_iter != functions_.end()) {
+    *output = function_iter->second.get();
+    return;
+  }
+  if (shared_base_ != nullptr) {
+    auto shared_iter = shared_base_->functions.find(name);
+    if (shared_iter != shared_base_->functions.end()) {
+      *output = shared_iter->second.get();
+      return;
+    }
+  }
+  *output = nullptr;
 }
 
 void FunctionCatalog::GetFunctions(
@@ -817,13 +871,29 @@ void FunctionCatalog::GetFunctions(
   for (const auto& [name, function] : functions_) {
     output->insert(function.get());
   }
+  if (shared_base_ != nullptr) {
+    for (const auto& [name, function] : shared_base_->functions) {
+      output->insert(function.get());
+    }
+  }
 }
 
 void FunctionCatalog::GetTableValuedFunction(
     const std::string& name,
     const googlesql::TableValuedFunction** output) const {
   auto i = table_valued_functions_.find(name);
-  *output = i == table_valued_functions_.end() ? nullptr : i->second.get();
+  if (i != table_valued_functions_.end()) {
+    *output = i->second.get();
+    return;
+  }
+  if (shared_base_ != nullptr) {
+    auto shared_iter = shared_base_->table_valued_functions.find(name);
+    if (shared_iter != shared_base_->table_valued_functions.end()) {
+      *output = shared_iter->second.get();
+      return;
+    }
+  }
+  *output = nullptr;
 }
 
 void FunctionCatalog::AddFunctionAliases() {

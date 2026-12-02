@@ -16,6 +16,7 @@
 
 #include "frontend/collections/multiplexed_session_transaction_manager.h"
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -70,6 +71,23 @@ MultiplexedSessionTransactionManager::GetCurrentTransactionOnMultiplexedSession(
     return it->second;
   }
   return error::TransactionNotFound(txn_id);
+}
+
+void MultiplexedSessionTransactionManager::DeleteTransactionsOfDatabase(
+    const std::string& database_uri) {
+  // Destroy the transactions after releasing `mu_` so their destructors do not
+  // run while holding the manager lock.
+  std::vector<std::shared_ptr<Transaction>> deleted;
+  {
+    absl::MutexLock lock(mu_);
+    auto it = current_transactions_.lower_bound(std::make_pair(
+        database_uri, std::numeric_limits<backend::TransactionID>::min()));
+    while (it != current_transactions_.end() &&
+           it->first.first == database_uri) {
+      deleted.push_back(std::move(it->second));
+      it = current_transactions_.erase(it);
+    }
+  }
 }
 
 void MultiplexedSessionTransactionManager::RemoveFromCurrentTransactionsLocked(

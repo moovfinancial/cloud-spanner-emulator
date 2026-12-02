@@ -260,14 +260,17 @@ absl::Status DropDatabase(RequestContext* ctx,
                    GetInstance(ctx, MakeInstanceUri(project_id, instance_id)));
 
   // Clean up resources associated with the database.
-  // Every session goes, including those idle past their expiry, which
-  // ListSessions leaves out: each holds the database and with it all its data.
+  // Every session goes, including those idle past their expiry (which
+  // ListSessions leaves out), and retained multiplexed-session transactions
+  // are purged instead of waiting for their five-minute staleness TTL.
   auto maybe_database =
       ctx->env()->database_manager()->GetDatabase(request->database());
   if (maybe_database.ok()) {
     ctx->env()->session_manager()->DeleteSessionsOfDatabase(
         request->database());
   }
+  ctx->env()->mux_txn_manager()->DeleteTransactionsOfDatabase(
+      request->database());
 
   // Clean up the database.
   GOOGLESQL_RETURN_IF_ERROR(
