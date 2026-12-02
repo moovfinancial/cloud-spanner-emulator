@@ -60,6 +60,8 @@ class ColumnExpressionAnalysisCache {
              std::shared_ptr<const googlesql::AnalyzerOutput> output)
       ABSL_LOCKS_EXCLUDED(mu_);
 
+  void Clear() ABSL_LOCKS_EXCLUDED(mu_);
+
  private:
   static constexpr size_t kMaxEntries = 10000;
 

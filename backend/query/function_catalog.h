@@ -54,7 +54,8 @@ class FunctionCatalog {
   explicit FunctionCatalog(googlesql::TypeFactory* type_factory,
                            const std::string& catalog_name =
                                kCloudSpannerEmulatorFunctionCatalogName,
-                           const backend::Schema* schema = nullptr);
+                           const backend::Schema* schema = nullptr,
+                           bool enable_analysis_cache = true);
   void GetFunction(const std::string& name,
                    const googlesql::Function** output) const;
   void GetFunctions(
@@ -64,6 +65,9 @@ class FunctionCatalog {
       const googlesql::TableValuedFunction** output) const;
 
   void SetLatestSchema(const backend::Schema* schema) {
+    if (schema != latest_schema_) {
+      column_expression_analyses_.Clear();
+    }
     latest_schema_ = schema;
   }
 
@@ -71,7 +75,7 @@ class FunctionCatalog {
 
   // Analyses of column expressions that reference this catalog's functions.
   ColumnExpressionAnalysisCache* column_expression_analyses() const {
-    return &column_expression_analyses_;
+    return enable_analysis_cache_ ? &column_expression_analyses_ : nullptr;
   }
 
  private:
@@ -80,6 +84,7 @@ class FunctionCatalog {
   void AddSpannerFunctions();
   void AddGraphSafeToJsonSignatures();
 
+  bool enable_analysis_cache_ = true;
   mutable ColumnExpressionAnalysisCache column_expression_analyses_;
   void AddMlFunctions(googlesql::TypeFactory* type_factory);
   void AddSearchFunctions(googlesql::TypeFactory* type_factory);

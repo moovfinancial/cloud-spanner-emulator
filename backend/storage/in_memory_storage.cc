@@ -473,8 +473,13 @@ void InMemoryStorage::CleanUpDeletedColumns(absl::Time timestamp) {
 }
 
 bool InMemoryStorage::Empty() const {
-  absl::MutexLock lock(&mu_);
+  absl::MutexLock lock(mu_);
   return tables_.empty() && dropped_tables_.empty() && dropped_columns_.empty();
+}
+
+bool InMemoryStorage::HasNoRows() const {
+  absl::MutexLock lock(mu_);
+  return tables_.empty();
 }
 
 void InMemoryStorage::MarkDroppedTable(absl::Time timestamp,

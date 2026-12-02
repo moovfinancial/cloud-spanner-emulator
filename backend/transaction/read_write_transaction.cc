@@ -679,6 +679,10 @@ absl::Status ReadWriteTransaction::Commit() {
       return flush_status;
     }
 
+    // Release buffered mutations now that they have been flushed to storage.
+    transaction_store_->Clear();
+    deleted_key_ranges_by_table_.clear();
+
     // Mark the transaction as committed.
     state_ = State::kCommitted;
 

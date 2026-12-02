@@ -98,6 +98,9 @@ class InMemoryStorage : public Storage {
   // column, as the storage of a new database does.
   bool Empty() const ABSL_LOCKS_EXCLUDED(mu_);
 
+  // True when no table in storage has ever had a row written to it.
+  bool HasNoRows() const ABSL_LOCKS_EXCLUDED(mu_);
+
   absl::Time EarliestVersionTime() const override ABSL_LOCKS_EXCLUDED(mu_);
 
   // Removes every version and row that the queue holds as due by `now`, with

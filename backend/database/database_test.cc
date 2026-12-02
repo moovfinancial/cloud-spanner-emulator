@@ -885,8 +885,9 @@ TEST_F(DatabaseSchemaCacheTest, SchemaWithAChangeStreamIsNeverCopied) {
   EXPECT_NE(second->GetLatestSchema()->FindChangeStream("Stream"), nullptr);
 }
 
-// A dropped table is recorded in the storage of the database that dropped it.
-TEST_F(DatabaseSchemaCacheTest, SchemaBuiltWithADropIsNeverCopied) {
+// A table created and dropped during an empty database's initial DDL batch
+// never held any rows, so the resulting schema is still shareable.
+TEST_F(DatabaseSchemaCacheTest, SchemaBuiltWithADropOnEmptyStorageIsCopied) {
   const std::vector<std::string> statements = {
       "CREATE TABLE T(k INT64, v INT64) PRIMARY KEY(k)",
       "CREATE TABLE Gone(k INT64) PRIMARY KEY(k)", "DROP TABLE Gone"};
@@ -894,9 +895,44 @@ TEST_F(DatabaseSchemaCacheTest, SchemaBuiltWithADropIsNeverCopied) {
   auto second = Create("second", statements);
   ASSERT_NE(first, nullptr);
   ASSERT_NE(second, nullptr);
-  EXPECT_EQ(Since().built, 0);
-  EXPECT_EQ(Since().adopted, 0);
-  EXPECT_EQ(Since().not_shareable, 1);
+  EXPECT_EQ(Since().built, 1);
+  EXPECT_EQ(Since().adopted, 1);
+  EXPECT_EQ(Since().not_shareable, 0);
+  EXPECT_NE(second->GetLatestSchema()->FindTable("T"), nullptr);
+  EXPECT_EQ(second->GetLatestSchema()->FindTable("Gone"), nullptr);
+}
+
+TEST_F(DatabaseSchemaCacheTest, UpdateSchemaOnEmptyDatabaseUsesSchemaCache) {
+  const std::vector<std::string> statements = {
+      "CREATE TABLE T(k INT64, v INT64) PRIMARY KEY(k)",
+      "CREATE TABLE Gone(k INT64) PRIMARY KEY(k)", "DROP TABLE Gone"};
+
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      auto first, Database::Create(&clock_, "first_empty",
+                                   SchemaChangeOperation{}));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      auto second, Database::Create(&clock_, "second_empty",
+                                    SchemaChangeOperation{}));
+
+  int completed = 0;
+  absl::Time commit_ts;
+  absl::Status backfill_status;
+  GOOGLESQL_ASSERT_OK(first->UpdateSchema(
+      SchemaChangeOperation{.statements = statements}, &completed, &commit_ts,
+      &backfill_status));
+  GOOGLESQL_EXPECT_OK(backfill_status);
+  EXPECT_EQ(completed, 3);
+
+  GOOGLESQL_ASSERT_OK(second->UpdateSchema(
+      SchemaChangeOperation{.statements = statements}, &completed, &commit_ts,
+      &backfill_status));
+  GOOGLESQL_EXPECT_OK(backfill_status);
+  EXPECT_EQ(completed, 3);
+
+  EXPECT_EQ(Since().built, 1);
+  EXPECT_EQ(Since().adopted, 1);
+  EXPECT_NE(second->GetLatestSchema()->FindTable("T"), nullptr);
+  EXPECT_EQ(second->GetLatestSchema()->FindTable("Gone"), nullptr);
 }
 
 TEST_F(DatabaseSchemaCacheTest, PostgresqlDatabasesBuildTheirOwn) {
