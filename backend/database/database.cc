@@ -23,6 +23,7 @@
 #include "google/spanner/admin/database/v1/common.pb.h"
 #include "googlesql/public/types/type_factory.h"
 #include "absl/functional/bind_front.h"
+#include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -34,6 +35,7 @@
 #include "backend/common/ids.h"
 #include "backend/database/change_stream/change_stream_partition_churner.h"
 #include "backend/database/pg_oid_assigner/pg_oid_assigner.h"
+#include "backend/database/schema_cache.h"
 #include "backend/locking/manager.h"
 #include "backend/query/query_engine.h"
 #include "backend/schema/catalog/proto_bundle.h"
@@ -67,9 +69,11 @@ absl::StatusOr<std::unique_ptr<Database>> Database::Create(
   auto database = absl::WrapUnique(new Database());
   database->clock_ = clock;
   database->database_id_ = database_id;
-  database->storage_ = std::make_unique<InMemoryStorage>();
+  auto storage = std::make_unique<InMemoryStorage>();
+  database->in_memory_storage_ = storage.get();
+  database->storage_ = std::move(storage);
   database->lock_manager_ = std::make_unique<LockManager>(clock);
-  database->type_factory_ = std::make_unique<googlesql::TypeFactory>();
+  database->type_factory_ = std::make_shared<googlesql::TypeFactory>();
   database->action_manager_ = std::make_unique<ActionManager>();
   database->dialect_ = schema_change_operation.database_dialect;
   database->pg_oid_assigner_ = std::make_unique<PgOidAssigner>(
@@ -77,6 +81,7 @@ absl::StatusOr<std::unique_ptr<Database>> Database::Create(
       database_api::DatabaseDialect::POSTGRESQL);
 
   if (schema_change_operation.statements.empty()) {
+    database->is_fresh_empty_database_ = true;
     if (database->dialect_ == database_api::DatabaseDialect::POSTGRESQL) {
       // Create an empty schema with the dialect set.
       database->versioned_catalog_ =
@@ -87,13 +92,8 @@ absl::StatusOr<std::unique_ptr<Database>> Database::Create(
       database->versioned_catalog_ = std::make_unique<VersionedCatalog>();
     }
   } else {
-    SchemaUpdater updater;
-    GOOGLESQL_ASSIGN_OR_RETURN(
-        std::unique_ptr<const Schema> schema,
-        updater.CreateSchemaFromDDL(schema_change_operation,
-                                    database->GetSchemaChangeContext()));
-    database->versioned_catalog_ =
-        std::make_unique<VersionedCatalog>(std::move(schema));
+    GOOGLESQL_RETURN_IF_ERROR(
+        database->CreateSchema(schema_change_operation));
   }
 
   database->query_engine_ = std::make_unique<QueryEngine>(
@@ -124,6 +124,95 @@ absl::StatusOr<std::unique_ptr<Database>> Database::Create(
 
   return database;
 }
+
+namespace {
+
+// Whether a schema just built for a new database can be copied for another
+// one. It can when the build left nothing but the schema, and the schema has
+// nothing that lives outside its nodes:
+// - a sequence, which an identity column also makes, counts in a map of the
+//   process under its own ID;
+// - a change stream has partition rows, written to storage when it is made,
+//   and a churner thread that follows them;
+// - a queue keeps messages, and what of that lives outside its node has not
+//   been worked out, so it is left to build;
+// - a row written to storage is the trace of a backfill. Dropped tables or
+//   columns recorded while applying migrations to an empty database never held
+//   any rows, so clean-up is a no-op and the final schema is still shareable.
+// These are read off the result, not guessed from the statements: a column
+// may be named `sequence`.
+bool IsShareable(const Schema& schema, const InMemoryStorage& storage) {
+  return schema.sequences().empty() && schema.change_streams().empty() &&
+         schema.queues().empty() && storage.HasNoRows();
+}
+
+}  // namespace
+
+absl::StatusOr<std::unique_ptr<const Schema>> Database::BuildOrAdoptSchema(
+    const SchemaChangeOperation& schema_change_operation,
+    absl::Time schema_change_timestamp) {
+  // PostgreSQL databases always build their own: their schema objects carry
+  // OIDs handed out by the database's own assigner.
+  std::unique_ptr<SchemaCache::Build> build;
+  if (SchemaCache::Enabled() &&
+      dialect_ == database_api::DatabaseDialect::GOOGLE_STANDARD_SQL) {
+    SchemaCache::Lookup lookup = SchemaCache::Instance().Acquire(
+        SchemaCache::KeyFor(schema_change_operation));
+    if (lookup.built != nullptr) {
+      auto schema = lookup.built->CloneFor(database_id_);
+      if (schema.ok()) {
+        adopted_schema_ = std::move(lookup.built);
+        table_id_generator_.set_next_seq(adopted_schema_->next_table_id());
+        column_id_generator_.set_next_seq(adopted_schema_->next_column_id());
+        queue_id_generator_.set_next_seq(adopted_schema_->next_queue_id());
+        return std::move(schema).value();
+      }
+      // A schema that was built can be copied, so this is a defect. The
+      // database is still owed its schema: build it.
+      ABSL_LOG(ERROR) << "Could not copy a cached schema, building it instead: "
+                      << schema.status();
+    }
+    build = std::move(lookup.build);
+  }
+
+  // If this returns early, `build` is destroyed unreported, which tells the
+  // creates waiting on it to build their own.
+  auto context = GetSchemaChangeContext();
+  context.schema_change_timestamp = schema_change_timestamp;
+  SchemaUpdater updater;
+  GOOGLESQL_ASSIGN_OR_RETURN(
+      std::unique_ptr<const Schema> schema,
+      updater.CreateSchemaFromDDL(schema_change_operation, context));
+
+  if (build != nullptr) {
+    // What is published is a copy, not the schema this database goes on to
+    // use: this database may be dropped, or change its schema, at any time.
+    absl::StatusOr<std::unique_ptr<const Schema>> copy =
+        schema != nullptr && IsShareable(*schema, *in_memory_storage_)
+            ? CloneSchema(*schema, /*database_id=*/"")
+            : absl::StatusOr<std::unique_ptr<const Schema>>(nullptr);
+    if (copy.ok() && *copy != nullptr) {
+      build->Publish(std::make_shared<const BuiltSchema>(
+          type_factory_, std::move(copy).value(),
+          table_id_generator_.next_seq(), column_id_generator_.next_seq(),
+          queue_id_generator_.next_seq()));
+    } else {
+      build->MarkNotShareable();
+    }
+  }
+
+  return schema;
+}
+
+absl::Status Database::CreateSchema(
+    const SchemaChangeOperation& schema_change_operation) {
+  GOOGLESQL_ASSIGN_OR_RETURN(
+      std::unique_ptr<const Schema> schema,
+      BuildOrAdoptSchema(schema_change_operation, absl::Time()));
+  versioned_catalog_ = std::make_unique<VersionedCatalog>(std::move(schema));
+  return absl::OkStatus();
+}
+
 absl::StatusOr<std::unique_ptr<ReadOnlyTransaction>>
 Database::CreateReadOnlyTransaction(const ReadOnlyOptions& options) {
   return std::make_unique<ReadOnlyTransaction>(
@@ -144,6 +233,7 @@ SchemaChangeContext Database::GetSchemaChangeContext() {
   return SchemaChangeContext{
       .type_factory = type_factory_.get(),
       .table_id_generator = &table_id_generator_,
+      .queue_id_generator = &queue_id_generator_,
       .column_id_generator = &column_id_generator_,
       .storage = storage_.get(),
       .pg_oid_assigner = pg_oid_assigner_.get(),
@@ -170,23 +260,39 @@ absl::Status Database::UpdateSchema(
   // be invisible to other read-only/read-write transactions.
   GOOGLESQL_ASSIGN_OR_RETURN(auto update_timestamp, lock.ReserveCommitTimestamp());
 
-  auto context = GetSchemaChangeContext();
-  context.schema_change_timestamp = update_timestamp;
-  const Schema* existing_schema = versioned_catalog_->GetLatestSchema();
-  SchemaUpdater updater;
-  GOOGLESQL_ASSIGN_OR_RETURN(auto result,
-                   updater.UpdateSchemaFromDDL(
-                       existing_schema, schema_change_operation, context));
-  *commit_timestamp = update_timestamp;
-  *num_succesful_statements = result.num_successful_statements;
-  *backfill_status = result.backfill_status;
+  std::unique_ptr<const Schema> updated_schema;
+  if (is_fresh_empty_database_ && in_memory_storage_->Empty() &&
+      dialect_ == database_api::DatabaseDialect::GOOGLE_STANDARD_SQL) {
+    // A freshly created empty database applying its first DDL batch has no
+    // rows, so it can share the schema cache and per-statement snapshot
+    // release path with CreateDatabase.
+    GOOGLESQL_ASSIGN_OR_RETURN(
+        updated_schema,
+        BuildOrAdoptSchema(schema_change_operation, update_timestamp));
+    *commit_timestamp = update_timestamp;
+    *num_succesful_statements = schema_change_operation.statements.size();
+    *backfill_status = absl::OkStatus();
+  } else {
+    auto context = GetSchemaChangeContext();
+    context.schema_change_timestamp = update_timestamp;
+    const Schema* existing_schema = versioned_catalog_->GetLatestSchema();
+    SchemaUpdater updater;
+    GOOGLESQL_ASSIGN_OR_RETURN(auto result,
+                     updater.UpdateSchemaFromDDL(
+                         existing_schema, schema_change_operation, context));
+    *commit_timestamp = update_timestamp;
+    *num_succesful_statements = result.num_successful_statements;
+    *backfill_status = result.backfill_status;
+    updated_schema = std::move(result.updated_schema);
+  }
+  is_fresh_empty_database_ = false;
 
   // We update the schema even if the backfill status was not OK, the returned
   // schema will be the schema for the last valid statement before the statement
   // for which the backfill/verification failed.
-  if (result.updated_schema != nullptr) {
+  if (updated_schema != nullptr) {
     GOOGLESQL_RETURN_IF_ERROR(versioned_catalog_->AddSchema(
-        update_timestamp, std::move(result.updated_schema)));
+        update_timestamp, std::move(updated_schema)));
     action_manager_->AddActionsForSchema(versioned_catalog_->GetLatestSchema(),
                                          query_engine_->function_catalog(),
                                          query_engine_->type_factory());

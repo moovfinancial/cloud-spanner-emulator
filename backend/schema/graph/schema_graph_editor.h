@@ -64,6 +64,8 @@ class SchemaGraphEditor {
   SchemaGraphEditor(const SchemaGraph* original_graph,
                     SchemaValidationContext* context)
       : original_graph_(original_graph),
+        original_nodes_(original_graph->GetSchemaNodes().begin(),
+                        original_graph->GetSchemaNodes().end()),
         context_(context),
         cloned_pool_(std::make_unique<SchemaObjectsPool>()) {
     context_->set_added_nodes(&added_nodes_);
@@ -181,6 +183,12 @@ class SchemaGraphEditor {
     return absl::OkStatus();
   }
 
+  // Returns a copy of the original graph: a clone of every node, in the
+  // original order, with every reference between nodes pointing at a clone.
+  // Nothing is validated, since nothing changed. Only for an editor with no
+  // modifications, and the editor must not be used afterwards.
+  absl::StatusOr<std::unique_ptr<SchemaGraph>> CloneGraph();
+
   // Returns true if the graph has any modifications.
   bool HasModifications() const {
     return !deleted_nodes_.empty() || !edited_clones_.empty() ||
@@ -280,8 +288,7 @@ class SchemaGraphEditor {
   // The original graph.
   const SchemaGraph* original_graph_ = nullptr;
 
-  // The nodes of the original graph, so a node is looked up in constant time
-  // and not by a scan of the whole schema per node cloned.
+  // Set of nodes in `original_graph_`.
   absl::flat_hash_set<const SchemaNode*> original_nodes_;
 
   // Validation context passed to Validate() and ValidateUpdate() methods for

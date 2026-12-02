@@ -32,11 +32,13 @@
 #include "backend/common/ids.h"
 #include "backend/database/change_stream/change_stream_partition_churner.h"
 #include "backend/database/pg_oid_assigner/pg_oid_assigner.h"
+#include "backend/database/schema_cache.h"
 #include "backend/locking/manager.h"
 #include "backend/query/query_engine.h"
 #include "backend/schema/catalog/schema.h"
 #include "backend/schema/catalog/versioned_catalog.h"
 #include "backend/schema/updater/schema_updater.h"
+#include "backend/storage/in_memory_storage.h"
 #include "backend/storage/storage.h"
 #include "backend/transaction/options.h"
 #include "backend/transaction/read_only_transaction.h"
@@ -130,6 +132,19 @@ class Database {
 
   SchemaChangeContext GetSchemaChangeContext();
 
+  // Builds or adopts from the schema cache the schema of
+  // `schema_change_operation` for an empty database with no stored rows,
+  // offering a newly built schema to the cache if nothing in it belongs to this
+  // database alone. Called by both CreateSchema and an empty DB's first
+  // UpdateSchema.
+  absl::StatusOr<std::unique_ptr<const Schema>> BuildOrAdoptSchema(
+      const SchemaChangeOperation& schema_change_operation,
+      absl::Time schema_change_timestamp);
+
+  // Gives a database being created the schema of `schema_change_operation`.
+  absl::Status CreateSchema(
+      const SchemaChangeOperation& schema_change_operation);
+
   // Clock to provide commit timestamps.
   Clock* clock_;
 
@@ -145,17 +160,35 @@ class Database {
   // Unique ID generator for storage ChangeStreamIDs.
   ChangeStreamIDGenerator change_stream_id_generator_;
 
+  // Unique ID generator for storage QueueIDs.
+  QueueIDGenerator queue_id_generator_;
+
   // Unique ID generator for storage ColumnIDs.
   ColumnIDGenerator column_id_generator_;
 
-  // Underlying storage for the database.
+  // The schema this database copied at creation, when it did not build its
+  // own. Held because the copy's column types belong to the type factory of
+  // the database that built it. Declared before everything that holds a
+  // schema, a type or a value, so that it is released after them.
+  std::shared_ptr<const BuiltSchema> adopted_schema_;
+
+  // Underlying storage for the database. `in_memory_storage_` is a non-owning
+  // typed alias to `storage_` for empty/no-rows checks in schema caching.
   std::unique_ptr<Storage> storage_;
+  InMemoryStorage* in_memory_storage_ = nullptr;
+
+  // True when the database was created with no DDL statements and has not yet
+  // applied any schema update (including schema-only changes such as ALTER
+  // DATABASE OPTIONS or CREATE PROTO BUNDLE that leave storage empty).
+  bool is_fresh_empty_database_ = false;
 
   // Lock management.
   std::unique_ptr<LockManager> lock_manager_;
 
-  // Type factory used for all GoogleSQL operations on this database.
-  std::unique_ptr<googlesql::TypeFactory> type_factory_;
+  // Type factory used for all GoogleSQL operations on this database. Shared
+  // with the schema cache once this database's schema is published there: the
+  // copies other databases take point at types this factory owns.
+  std::shared_ptr<googlesql::TypeFactory> type_factory_;
 
   // Versioned catalog of this database.
   std::unique_ptr<VersionedCatalog> versioned_catalog_;

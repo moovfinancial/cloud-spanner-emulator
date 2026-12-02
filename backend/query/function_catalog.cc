@@ -575,6 +575,13 @@ std::unique_ptr<googlesql::Function> SecureContextFunction(
 
 namespace {
 
+// Cap idle pooled catalogs to avoid holding unbounded FunctionCatalog copies
+// after bursts of concurrent DDL validations. Pooled catalogs are used only by
+// stack-local AnalyzerOutput objects during DDL validation/backfill and share
+// the process-wide PooledCatalogTypeFactory, so deleting excess catalogs on
+// return does not dangle any schema types or expressions.
+constexpr size_t kMaxPooledCatalogs = 4;
+
 absl::Mutex pooled_catalogs_mu(absl::kConstInit);
 
 std::vector<FunctionCatalog*>& PooledCatalogs() {
@@ -600,21 +607,39 @@ PooledFunctionCatalog::PooledFunctionCatalog(
     }
   }
   if (catalog_ == nullptr) {
-    catalog_ = new FunctionCatalog(PooledCatalogTypeFactory());
+    // Pooled catalogs are shared across schemas and databases during DDL
+    // validation; caching per-column AnalyzerOutputs here would leak ASTs
+    // globally because every DDL statement allocates fresh Column pointers.
+    catalog_ = new FunctionCatalog(PooledCatalogTypeFactory(),
+                                   kCloudSpannerEmulatorFunctionCatalogName,
+                                   /*schema=*/nullptr,
+                                   /*enable_analysis_cache=*/false);
   }
   catalog_->SetLatestSchema(latest_schema);
 }
 
 PooledFunctionCatalog::~PooledFunctionCatalog() {
   catalog_->SetLatestSchema(nullptr);
-  absl::MutexLock lock(pooled_catalogs_mu);
-  PooledCatalogs().push_back(catalog_);
+  bool keep = false;
+  {
+    absl::MutexLock lock(pooled_catalogs_mu);
+    if (PooledCatalogs().size() < kMaxPooledCatalogs) {
+      PooledCatalogs().push_back(catalog_);
+      keep = true;
+    }
+  }
+  if (!keep) {
+    delete catalog_;
+  }
 }
 
 FunctionCatalog::FunctionCatalog(googlesql::TypeFactory* type_factory,
                                  const std::string& catalog_name,
-                                 const backend::Schema* schema)
-    : catalog_name_(catalog_name), latest_schema_(schema) {
+                                 const backend::Schema* schema,
+                                 bool enable_analysis_cache)
+    : enable_analysis_cache_(enable_analysis_cache),
+      catalog_name_(catalog_name),
+      latest_schema_(schema) {
   // Add the subset of GoogleSQL built-in functions supported by Cloud Spanner.
   AddGoogleSQLBuiltInFunctions(type_factory);
   // Add Cloud Spanner specific functions.

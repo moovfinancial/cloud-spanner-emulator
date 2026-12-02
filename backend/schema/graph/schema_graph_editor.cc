@@ -86,14 +86,16 @@ absl::StatusOr<const SchemaNode*> SchemaGraphEditor::Clone(
     return node;
   }
 
-  const SchemaNode* ret = nullptr;
-  NodeKind kind = GetNodeKind(node);
   const SchemaNode* clone = FindClone(node);
   if (clone != nullptr) {
     GOOGLESQL_VLOG(5) << std::string(depth_, ' ') << "Found already visited "
             << NodeKindString(clone) << " node :" << clone->DebugString();
-    ret = clone;
-  } else if (kind == kAdded || kind == kEdited || kind == kCloned) {
+    return clone;
+  }
+
+  const SchemaNode* ret = nullptr;
+  NodeKind kind = GetNodeKind(node);
+  if (kind == kAdded || kind == kEdited || kind == kCloned) {
     SchemaNode* mutable_node = const_cast<SchemaNode*>(node);
     // When called with non-original nodes, clone_map_ acts as a 'visited' set.
     clone_map_[node] = node;
@@ -200,6 +202,14 @@ SchemaGraphEditor::CanonicalizeGraph() {
       << cloned_pool_ptr->DebugString();
 
   return cloned_graph;
+}
+
+absl::StatusOr<std::unique_ptr<SchemaGraph>> SchemaGraphEditor::CloneGraph() {
+  GOOGLESQL_RET_CHECK(!HasModifications());
+  GOOGLESQL_RETURN_IF_ERROR(CanonicalizeEdits());
+  GOOGLESQL_RET_CHECK_EQ(new_nodes_.size(), num_original_nodes());
+  return std::make_unique<SchemaGraph>(std::move(new_nodes_),
+                                       std::move(cloned_pool_));
 }
 
 absl::Status SchemaGraphEditor::CanonicalizeEdits() {

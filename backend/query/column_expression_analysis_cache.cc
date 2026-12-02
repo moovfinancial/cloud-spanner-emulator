@@ -74,6 +74,11 @@ void ColumnExpressionAnalysisCache::Store(
   entries_[key] = std::move(output);
 }
 
+void ColumnExpressionAnalysisCache::Clear() {
+  absl::MutexLock lock(&mu_);
+  entries_.clear();
+}
+
 bool ColumnExpressionAnalysisCache::IsShareable(
     const googlesql::AnalyzerOutput& output) {
   std::vector<const googlesql::ResolvedNode*> nodes;

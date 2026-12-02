@@ -44,10 +44,11 @@ namespace backend {
 // and reused by every later catalog.
 //
 // The cache belongs to the engine's FunctionCatalog, because a resolved
-// expression points at that catalog's functions and must not outlive them. An
-// expression that resolves to a sequence, a SQL UDF or a subquery is never
-// cached: its resolved tree would point at objects the per-statement catalog
-// owns.
+// expression points at that catalog's functions and must not outlive them. It
+// is cleared whenever the catalog switches to a new schema, because keys
+// include Column pointers. An expression that resolves to a sequence, a SQL
+// UDF or a subquery is never cached: its resolved tree would point at objects
+// the per-statement catalog owns.
 class ColumnExpressionAnalysisCache {
  public:
   static std::string KeyFor(const Column* column,
@@ -59,6 +60,8 @@ class ColumnExpressionAnalysisCache {
   void Store(const std::string& key,
              std::shared_ptr<const googlesql::AnalyzerOutput> output)
       ABSL_LOCKS_EXCLUDED(mu_);
+
+  void Clear() ABSL_LOCKS_EXCLUDED(mu_);
 
  private:
   static constexpr size_t kMaxEntries = 10000;
