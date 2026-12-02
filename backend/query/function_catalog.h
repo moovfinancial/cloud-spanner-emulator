@@ -64,12 +64,7 @@ class FunctionCatalog {
       const std::string& name,
       const googlesql::TableValuedFunction** output) const;
 
-  void SetLatestSchema(const backend::Schema* schema) {
-    if (schema != latest_schema_) {
-      column_expression_analyses_.Clear();
-    }
-    latest_schema_ = schema;
-  }
+  void SetLatestSchema(const backend::Schema* schema);
 
   const backend::Schema* GetLatestSchema() const { return latest_schema_; }
 
@@ -79,9 +74,20 @@ class FunctionCatalog {
   }
 
  private:
+  struct SharedBuiltInCatalog;
+
+  FunctionCatalog(googlesql::TypeFactory* type_factory,
+                  const std::string& catalog_name,
+                  const backend::Schema* schema, bool enable_analysis_cache,
+                  database_api::DatabaseDialect dialect);
+
+  static const SharedBuiltInCatalog* GetSharedBuiltInCatalog(
+      database_api::DatabaseDialect dialect);
+
   void AddGoogleSQLBuiltInFunctions(googlesql::TypeFactory* type_factory);
   void AddPGLambdaFunctions();
-  void AddSpannerFunctions();
+  void AddStaticSpannerFunctions();
+  void AddSchemaDependentSpannerFunctions();
   void AddGraphSafeToJsonSignatures();
 
   bool enable_analysis_cache_ = true;
@@ -116,6 +122,9 @@ class FunctionCatalog {
   std::unique_ptr<googlesql::Function> GetNextSequenceValueFunction(
       const std::string& catalog_name);
 
+  // Immutable process-wide built-in functions shared across all databases using
+  // the default catalog name. Null only when a custom catalog_name is used.
+  const SharedBuiltInCatalog* shared_base_ = nullptr;
   CaseInsensitiveStringMap<std::unique_ptr<googlesql::Function>> functions_;
   CaseInsensitiveStringMap<std::unique_ptr<googlesql::TableValuedFunction>>
       table_valued_functions_;
@@ -125,23 +134,20 @@ class FunctionCatalog {
   const backend::Schema* latest_schema_;
 };
 
-// Lends a FunctionCatalog from a process-wide pool. Building one creates the
-// thousands of GoogleSQL built-in functions, which costs milliseconds; a schema
-// change analyzes each default and generated column, so it borrows one instead.
-// Catalogs are built with a process-wide type factory and never freed, so
-// types and functions from them stay valid. A borrowed catalog is used by one
-// thread at a time.
+// Lightweight FunctionCatalog wrapper used during DDL validation and backfills.
+// Built-in functions are served from the process-wide shared base catalog, so
+// each instance only allocates the few schema-dependent functions.
 class PooledFunctionCatalog {
  public:
   explicit PooledFunctionCatalog(const backend::Schema* latest_schema);
-  ~PooledFunctionCatalog();
+  ~PooledFunctionCatalog() = default;
   PooledFunctionCatalog(const PooledFunctionCatalog&) = delete;
   PooledFunctionCatalog& operator=(const PooledFunctionCatalog&) = delete;
 
-  FunctionCatalog* get() const { return catalog_; }
+  FunctionCatalog* get() { return &catalog_; }
 
  private:
-  FunctionCatalog* catalog_;
+  FunctionCatalog catalog_;
 };
 
 }  // namespace backend

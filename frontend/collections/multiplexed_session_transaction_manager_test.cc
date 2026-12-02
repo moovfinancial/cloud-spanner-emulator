@@ -221,6 +221,46 @@ TEST_F(MultiplexedSessionTransactionManagerTest, TransactionCollision) {
   ASSERT_NE(txn_from_manager1, txn_from_manager2);
 }
 
+TEST_F(MultiplexedSessionTransactionManagerTest, DeleteTransactionsOfDatabase) {
+  MultiplexedSessionTransactionManager mux_txn_manager;
+
+  spanner_api::TransactionOptions options;
+  options.mutable_read_write();
+
+  auto txn1 = std::make_shared<Transaction>(
+      CreateReadWriteTransaction(1), nullptr, options,
+      Transaction::Usage::kMultiUse);
+  auto txn2 = std::make_shared<Transaction>(
+      CreateReadWriteTransaction(2), nullptr, options,
+      Transaction::Usage::kMultiUse);
+  auto txn_other = std::make_shared<Transaction>(
+      CreateReadWriteTransaction(1), nullptr, options,
+      Transaction::Usage::kMultiUse);
+
+  GOOGLESQL_ASSERT_OK(
+      mux_txn_manager.AddToCurrentTransactions(txn1, kDatabaseUri, 1));
+  GOOGLESQL_ASSERT_OK(
+      mux_txn_manager.AddToCurrentTransactions(txn2, kDatabaseUri, 2));
+  GOOGLESQL_ASSERT_OK(
+      mux_txn_manager.AddToCurrentTransactions(txn_other, kDatabaseUri2, 1));
+
+  mux_txn_manager.DeleteTransactionsOfDatabase(kDatabaseUri);
+
+  EXPECT_THAT(
+      mux_txn_manager.GetCurrentTransactionOnMultiplexedSession(kDatabaseUri,
+                                                                1),
+      StatusIs(absl::StatusCode::kNotFound));
+  EXPECT_THAT(
+      mux_txn_manager.GetCurrentTransactionOnMultiplexedSession(kDatabaseUri,
+                                                                2),
+      StatusIs(absl::StatusCode::kNotFound));
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<Transaction> remaining,
+      mux_txn_manager.GetCurrentTransactionOnMultiplexedSession(kDatabaseUri2,
+                                                                1));
+  EXPECT_EQ(remaining, txn_other);
+}
+
 }  // namespace
 
 }  // namespace frontend
