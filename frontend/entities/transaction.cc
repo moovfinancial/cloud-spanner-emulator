@@ -266,11 +266,7 @@ absl::Status Transaction::Write(const backend::Mutation& mutation) {
 absl::Status Transaction::Commit() {
   mu_.AssertHeld();
   if (type_ == kReadWrite) {
-    absl::Status status = read_write()->Commit();
-    if (status.ok()) {
-      dml_requests_.clear();
-    }
-    return status;
+    return read_write()->Commit();
   }
   return error::CannotCommitRollbackReadOnlyOrPartitionedDmlTransaction();
 }
@@ -286,11 +282,7 @@ absl::Status Transaction::Invalidate() {
 absl::Status Transaction::Rollback() {
   mu_.AssertHeld();
   if (type_ == kReadWrite) {
-    absl::Status status = read_write()->Rollback();
-    if (status.ok()) {
-      dml_requests_.clear();
-    }
-    return status;
+    return read_write()->Rollback();
   }
   return error::CannotCommitRollbackReadOnlyOrPartitionedDmlTransaction();
 }

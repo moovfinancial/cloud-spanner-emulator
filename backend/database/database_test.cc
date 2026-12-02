@@ -931,8 +931,50 @@ TEST_F(DatabaseSchemaCacheTest, UpdateSchemaOnEmptyDatabaseUsesSchemaCache) {
 
   EXPECT_EQ(Since().built, 1);
   EXPECT_EQ(Since().adopted, 1);
+  EXPECT_EQ(Since().not_shareable, 0);
   EXPECT_NE(second->GetLatestSchema()->FindTable("T"), nullptr);
   EXPECT_EQ(second->GetLatestSchema()->FindTable("Gone"), nullptr);
+
+  // A subsequent UpdateSchema on the same database uses the normal update path.
+  const std::vector<std::string> more_statements = {
+      "CREATE TABLE Extra(k INT64) PRIMARY KEY(k)"};
+  GOOGLESQL_ASSERT_OK(second->UpdateSchema(
+      SchemaChangeOperation{.statements = more_statements}, &completed,
+      &commit_ts, &backfill_status));
+  GOOGLESQL_EXPECT_OK(backfill_status);
+  EXPECT_EQ(completed, 1);
+  EXPECT_NE(second->GetLatestSchema()->FindTable("Extra"), nullptr);
+  EXPECT_EQ(first->GetLatestSchema()->FindTable("Extra"), nullptr);
+}
+
+TEST_F(DatabaseSchemaCacheTest, UpdateSchemaOnEmptyDatabaseInvalidDdlLeavesEmpty) {
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(
+      auto db, Database::Create(&clock_, "empty_invalid",
+                                SchemaChangeOperation{}));
+
+  int completed = 0;
+  absl::Time commit_ts;
+  absl::Status backfill_status;
+  const std::vector<std::string> bad_statements = {
+      "CREATE TABLE T(k INT64) PRIMARY KEY(k)",
+      "CREATE TABLE U(k INT64) PRIMARY KEY(k)",
+      "ALTER TABLE Missing ADD COLUMN x INT64"};
+  EXPECT_FALSE(db->UpdateSchema(
+                     SchemaChangeOperation{.statements = bad_statements},
+                     &completed, &commit_ts, &backfill_status)
+                   .ok());
+  EXPECT_EQ(db->GetLatestSchema()->FindTable("T"), nullptr);
+  EXPECT_EQ(db->GetLatestSchema()->FindTable("U"), nullptr);
+
+  // A subsequent valid DDL batch still succeeds and uses the schema cache.
+  const std::vector<std::string> good_statements = {
+      "CREATE TABLE T(k INT64) PRIMARY KEY(k)"};
+  GOOGLESQL_ASSERT_OK(db->UpdateSchema(
+      SchemaChangeOperation{.statements = good_statements}, &completed,
+      &commit_ts, &backfill_status));
+  GOOGLESQL_EXPECT_OK(backfill_status);
+  EXPECT_EQ(completed, 1);
+  EXPECT_NE(db->GetLatestSchema()->FindTable("T"), nullptr);
 }
 
 TEST_F(DatabaseSchemaCacheTest, PostgresqlDatabasesBuildTheirOwn) {

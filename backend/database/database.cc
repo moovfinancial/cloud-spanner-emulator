@@ -136,14 +136,12 @@ namespace {
 //   and a churner thread that follows them;
 // - a queue keeps messages, and what of that lives outside its node has not
 //   been worked out, so it is left to build;
-// - a row in storage or a dropped table or column recorded there is the trace
-//   of a backfill or of a statement that dropped something.
+// - a row written to storage is the trace of a backfill. Dropped tables or
+//   columns recorded while applying migrations to an empty database never held
+//   any rows, so clean-up is a no-op and the final schema is still shareable.
 // These are read off the result, not guessed from the statements: a column
 // may be named `sequence`.
 bool IsShareable(const Schema& schema, const InMemoryStorage& storage) {
-  // Dropped tables or columns recorded while applying migrations to an empty
-  // database have no rows in storage, so clean-up is a no-op and the final
-  // schema is still shareable.
   return schema.sequences().empty() && schema.change_streams().empty() &&
          schema.queues().empty() && storage.HasNoRows();
 }

@@ -575,6 +575,13 @@ std::unique_ptr<googlesql::Function> SecureContextFunction(
 
 namespace {
 
+// Cap idle pooled catalogs to avoid holding unbounded FunctionCatalog copies
+// after bursts of concurrent DDL validations. Pooled catalogs are used only by
+// stack-local AnalyzerOutput objects during DDL validation/backfill and share
+// the process-wide PooledCatalogTypeFactory, so deleting excess catalogs on
+// return does not dangle any schema types or expressions.
+constexpr size_t kMaxPooledCatalogs = 4;
+
 absl::Mutex pooled_catalogs_mu(absl::kConstInit);
 
 std::vector<FunctionCatalog*>& PooledCatalogs() {
@@ -613,7 +620,6 @@ PooledFunctionCatalog::PooledFunctionCatalog(
 
 PooledFunctionCatalog::~PooledFunctionCatalog() {
   catalog_->SetLatestSchema(nullptr);
-  constexpr size_t kMaxPooledCatalogs = 4;
   bool keep = false;
   {
     absl::MutexLock lock(pooled_catalogs_mu);

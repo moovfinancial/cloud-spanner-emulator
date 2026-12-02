@@ -133,7 +133,10 @@ class Database {
   SchemaChangeContext GetSchemaChangeContext();
 
   // Builds or adopts from the schema cache the schema of
-  // `schema_change_operation` for an empty database with no stored rows.
+  // `schema_change_operation` for an empty database with no stored rows,
+  // offering a newly built schema to the cache if nothing in it belongs to this
+  // database alone. Called by both CreateSchema and an empty DB's first
+  // UpdateSchema.
   absl::StatusOr<std::unique_ptr<const Schema>> BuildOrAdoptSchema(
       const SchemaChangeOperation& schema_change_operation,
       absl::Time schema_change_timestamp);
@@ -169,12 +172,14 @@ class Database {
   // schema, a type or a value, so that it is released after them.
   std::shared_ptr<const BuiltSchema> adopted_schema_;
 
-  // Underlying storage for the database.
+  // Underlying storage for the database. `in_memory_storage_` is a non-owning
+  // typed alias to `storage_` for empty/no-rows checks in schema caching.
   std::unique_ptr<Storage> storage_;
   InMemoryStorage* in_memory_storage_ = nullptr;
 
   // True when the database was created with no DDL statements and has not yet
-  // applied any schema update.
+  // applied any schema update (including schema-only changes such as ALTER
+  // DATABASE OPTIONS or CREATE PROTO BUNDLE that leave storage empty).
   bool is_fresh_empty_database_ = false;
 
   // Lock management.
