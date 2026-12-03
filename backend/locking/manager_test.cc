@@ -284,6 +284,13 @@ TEST_F(LockManagerTest, ConcurrentDestroyAndEnqueueLockDoesNotUseAfterFree) {
     t.join();
   }
 
+  // Verify the lock manager is left with no stale active handle.
+  std::unique_ptr<LockHandle> final_lh = manager()->CreateHandle(
+      TransactionID(++id_counter), /*try_abort_fn=*/nullptr,
+      TransactionPriority(1));
+  final_lh->EnqueueLock(request());
+  GOOGLESQL_EXPECT_OK(final_lh->Wait());
+
   config::set_abort_current_transaction_probability(prev_prob);
 }
 
