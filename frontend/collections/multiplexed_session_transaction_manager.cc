@@ -90,36 +90,40 @@ void MultiplexedSessionTransactionManager::DeleteTransactionsOfDatabase(
   }
 }
 
-void MultiplexedSessionTransactionManager::RemoveFromCurrentTransactionsLocked(
-    const std::string& database_uri, backend::TransactionID txn_id) {
-  current_transactions_.erase(std::make_pair(database_uri, txn_id));
-}
-
-void MultiplexedSessionTransactionManager::ClearOldTransactionsLocked() {
-  std::vector<std::pair<std::string, backend::TransactionID>>
-      transactions_to_remove;
+std::vector<std::shared_ptr<Transaction>>
+MultiplexedSessionTransactionManager::ClearOldTransactionsLocked() {
+  std::vector<std::shared_ptr<Transaction>> deleted;
   absl::Time now = absl::Now();
-  for (auto const& [key, txn] : current_transactions_) {
-    if (txn->IsClosed() ||
-        (now - txn->GetCreateTime() > old_transaction_staleness_duration_)) {
-      transactions_to_remove.push_back(key);
+  for (auto it = current_transactions_.begin();
+       it != current_transactions_.end();) {
+    if (it->second->IsClosed() ||
+        (now - it->second->GetCreateTime() >
+         old_transaction_staleness_duration_)) {
+      deleted.push_back(std::move(it->second));
+      it = current_transactions_.erase(it);
+    } else {
+      ++it;
     }
   }
-  for (auto const& key : transactions_to_remove) {
-    RemoveFromCurrentTransactionsLocked(key.first, key.second);
-  }
+  return deleted;
 }
 
 void MultiplexedSessionTransactionManager::ClearOldTransactions() {
-  absl::MutexLock lock(mu_);
-  ClearOldTransactionsLocked();
+  std::vector<std::shared_ptr<Transaction>> deleted;
+  {
+    absl::MutexLock lock(mu_);
+    deleted = ClearOldTransactionsLocked();
+  }
 }
 
 void MultiplexedSessionTransactionManager::MaybeClearOldTransactions() {
-  absl::MutexLock lock(mu_);
-  if (absl::Now() - last_clear_time_ > staleness_check_duration_) {
-    ClearOldTransactionsLocked();
-    last_clear_time_ = absl::Now();
+  std::vector<std::shared_ptr<Transaction>> deleted;
+  {
+    absl::MutexLock lock(mu_);
+    if (absl::Now() - last_clear_time_ > staleness_check_duration_) {
+      deleted = ClearOldTransactionsLocked();
+      last_clear_time_ = absl::Now();
+    }
   }
 }
 

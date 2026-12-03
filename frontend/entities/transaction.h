@@ -111,7 +111,8 @@ class Transaction {
                   backend_transaction,
               const backend::QueryEngine* query_engine,
               const spanner_api::TransactionOptions& options,
-              const Usage& usage);
+              const Usage& usage,
+              std::shared_ptr<Database> database = nullptr);
 
   // Mark the transaction as closed. This indicates that the transaction is no
   // longer valid in the context of its owning session.  For example, prior
@@ -246,6 +247,11 @@ class Transaction {
 
   // Returns true if the transaction is in the given state.
   bool HasState(const backend::ReadWriteTransaction::State& state) const;
+
+  // Keeps the database alive while `transaction_` holds raw pointers into it
+  // (LockManager, Storage, QueryEngine, VersionedCatalog, ActionManager).
+  // Declared before `transaction_` so the transaction is destroyed first.
+  std::shared_ptr<Database> database_;
 
   // The underlying backend transaction.
   std::variant<std::unique_ptr<backend::ReadWriteTransaction>,

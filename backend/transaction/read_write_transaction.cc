@@ -263,6 +263,12 @@ ReadWriteTransaction::ReadWriteTransaction(
           clock)),
       schema_(versioned_catalog_->GetLatestSchema()) {}
 
+ReadWriteTransaction::~ReadWriteTransaction() {
+  // Release any held lock before tearing down transaction state so LockManager
+  // cannot invoke TryAbort() on a partially-destroyed transaction.
+  lock_handle_->UnlockAll();
+}
+
 absl::StatusOr<absl::Time> ReadWriteTransaction::GetCommitTimestamp() {
   absl::MutexLock lock(mu_);
   if (state_ != State::kCommitted) {

@@ -38,6 +38,9 @@ LockHandle::LockHandle(LockManager* manager, TransactionID tid,
       priority_(priority) {}
 
 LockHandle::~LockHandle() {
+  // Release the lock before destroying this handle so LockManager never keeps
+  // a dangling active_handle_ pointer when an uncommitted transaction exits.
+  UnlockAll();
   absl::MutexLock lock(mu_);
   try_abort_transaction_fn_ = nullptr;
 }

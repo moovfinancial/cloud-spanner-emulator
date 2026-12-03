@@ -230,6 +230,63 @@ TEST_F(LockManagerTest, EnsuresSerializationWithParallelTransactions) {
   EXPECT_EQ(n * k, GetValue(absl::InfiniteFuture()));
 }
 
+TEST_F(LockManagerTest, DestroyingActiveLockHandleReleasesLock) {
+  int abort_calls = 0;
+  {
+    std::unique_ptr<LockHandle> lh1 = manager()->CreateHandle(
+        TransactionID(1),
+        [&]() -> absl::Status {
+          ++abort_calls;
+          return absl::OkStatus();
+        },
+        TransactionPriority(1));
+    lh1->EnqueueLock(request());
+    GOOGLESQL_ASSERT_OK(lh1->Wait());
+    // Destroy lh1 without calling UnlockAll().
+  }
+
+  std::unique_ptr<LockHandle> lh2 =
+      manager()->CreateHandle(TransactionID(2),
+                              /*try_abort_fn=*/nullptr, TransactionPriority(1));
+  lh2->EnqueueLock(request());
+  GOOGLESQL_EXPECT_OK(lh2->Wait());
+  EXPECT_EQ(abort_calls, 0);
+}
+
+TEST_F(LockManagerTest, ConcurrentDestroyAndEnqueueLockDoesNotUseAfterFree) {
+  const int prev_prob = config::abort_current_transaction_probability();
+  config::set_abort_current_transaction_probability(100);
+
+  constexpr int kThreads = 8;
+  constexpr int kIters = 200;
+  std::atomic<int> id_counter(0);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < kThreads; ++i) {
+    threads.emplace_back([&]() {
+      for (int j = 0; j < kIters; ++j) {
+        std::atomic<bool> alive(true);
+        auto lh = manager()->CreateHandle(
+            TransactionID(++id_counter),
+            [&alive]() -> absl::Status {
+              EXPECT_TRUE(alive.load());
+              return absl::OkStatus();
+            },
+            TransactionPriority(1));
+        lh->EnqueueLock(request());
+        // Intentionally destroy lh without calling UnlockAll() while other
+        // threads race to EnqueueLock and TryAbortTransaction.
+        lh.reset();
+        alive.store(false);
+      }
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+
+  config::set_abort_current_transaction_probability(prev_prob);
+}
+
 }  // namespace
 
 }  // namespace backend

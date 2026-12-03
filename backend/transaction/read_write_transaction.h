@@ -86,6 +86,8 @@ class ReadWriteTransaction : public RowReader, public RowWriter {
                        const VersionedCatalog* const versioned_catalog,
                        ActionManager* action_manager);
 
+  ~ReadWriteTransaction() override;
+
   absl::Status Read(const ReadArg& read_arg,
                     std::unique_ptr<RowCursor>* cursor) override
       ABSL_LOCKS_EXCLUDED(mu_);

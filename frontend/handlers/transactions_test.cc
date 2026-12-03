@@ -717,6 +717,66 @@ TEST_P(TransactionApiTest, CommitMultiplexedSessionIsolation) {
   EXPECT_EQ(read_response.rows_size(), 0);  // Should be empty!
 }
 
+TEST_P(TransactionApiTest, DeleteSessionReleasesActiveTransactionLock) {
+  if (GetSessionType() != SessionType::kRegularSession) {
+    return;
+  }
+
+  GOOGLESQL_ASSERT_OK_AND_ASSIGN(std::string temp_session_uri,
+                                 CreateTestSession(/*multiplexed=*/false));
+
+  // Begin a read-write transaction and execute a read to acquire the database
+  // lock, then delete the session without committing or rolling back.
+  spanner_api::BeginTransactionRequest begin_req1 = PARSE_TEXT_PROTO(R"pb(
+    options { read_write {} }
+  )pb");
+  begin_req1.set_session(temp_session_uri);
+  spanner_api::Transaction begin_resp1;
+  GOOGLESQL_ASSERT_OK(BeginTransaction(begin_req1, &begin_resp1));
+
+  spanner_api::ReadRequest read_req1 = PARSE_TEXT_PROTO(R"pb(
+    table: "test_table"
+    columns: "int64_col"
+    key_set { all: true }
+  )pb");
+  read_req1.set_session(temp_session_uri);
+  read_req1.mutable_transaction()->set_id(begin_resp1.id());
+  spanner_api::ResultSet read_resp1;
+  GOOGLESQL_ASSERT_OK(Read(read_req1, &read_resp1));
+
+  grpc::ClientContext del_ctx;
+  spanner_api::DeleteSessionRequest del_req;
+  del_req.set_name(temp_session_uri);
+  google::protobuf::Empty del_resp;
+  GOOGLESQL_ASSERT_OK(
+      test_env()->spanner_client()->DeleteSession(&del_ctx, del_req, &del_resp));
+
+  // A new read-write transaction on another session must acquire the lock
+  // without aborting or dereferencing the deleted session's LockHandle.
+  spanner_api::BeginTransactionRequest begin_req2 = PARSE_TEXT_PROTO(R"pb(
+    options { read_write {} }
+  )pb");
+  begin_req2.set_session(GetSessionUri(false));
+  spanner_api::Transaction begin_resp2;
+  GOOGLESQL_ASSERT_OK(BeginTransaction(begin_req2, &begin_resp2));
+
+  spanner_api::ReadRequest read_req2 = PARSE_TEXT_PROTO(R"pb(
+    table: "test_table"
+    columns: "int64_col"
+    key_set { all: true }
+  )pb");
+  read_req2.set_session(GetSessionUri(false));
+  read_req2.mutable_transaction()->set_id(begin_resp2.id());
+  spanner_api::ResultSet read_resp2;
+  GOOGLESQL_EXPECT_OK(Read(read_req2, &read_resp2));
+
+  spanner_api::CommitRequest commit_req2;
+  commit_req2.set_session(GetSessionUri(false));
+  commit_req2.set_transaction_id(begin_resp2.id());
+  spanner_api::CommitResponse commit_resp2;
+  GOOGLESQL_EXPECT_OK(Commit(commit_req2, &commit_resp2));
+}
+
 }  // namespace
 
 }  // namespace frontend
