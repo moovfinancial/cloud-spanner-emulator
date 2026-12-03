@@ -719,7 +719,7 @@ TEST_P(TransactionApiTest, CommitMultiplexedSessionIsolation) {
 
 TEST_P(TransactionApiTest, DeleteSessionReleasesActiveTransactionLock) {
   if (GetSessionType() != SessionType::kRegularSession) {
-    return;
+    GTEST_SKIP() << "DeleteSession applies only to regular sessions";
   }
 
   GOOGLESQL_ASSERT_OK_AND_ASSIGN(std::string temp_session_uri,

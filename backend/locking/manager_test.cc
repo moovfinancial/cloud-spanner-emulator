@@ -231,6 +231,16 @@ TEST_F(LockManagerTest, EnsuresSerializationWithParallelTransactions) {
 }
 
 TEST_F(LockManagerTest, DestroyingActiveLockHandleReleasesLock) {
+  struct ScopedAbortProb {
+    int prev = config::abort_current_transaction_probability();
+    explicit ScopedAbortProb(int p) {
+      config::set_abort_current_transaction_probability(p);
+    }
+    ~ScopedAbortProb() {
+      config::set_abort_current_transaction_probability(prev);
+    }
+  } scoped_prob(100);
+
   int abort_calls = 0;
   {
     std::unique_ptr<LockHandle> lh1 = manager()->CreateHandle(
@@ -254,21 +264,31 @@ TEST_F(LockManagerTest, DestroyingActiveLockHandleReleasesLock) {
 }
 
 TEST_F(LockManagerTest, ConcurrentDestroyAndEnqueueLockDoesNotUseAfterFree) {
-  const int prev_prob = config::abort_current_transaction_probability();
-  config::set_abort_current_transaction_probability(100);
+  struct ScopedAbortProb {
+    int prev = config::abort_current_transaction_probability();
+    explicit ScopedAbortProb(int p) {
+      config::set_abort_current_transaction_probability(p);
+    }
+    ~ScopedAbortProb() {
+      config::set_abort_current_transaction_probability(prev);
+    }
+  } scoped_prob(100);
 
   constexpr int kThreads = 8;
   constexpr int kIters = 200;
   std::atomic<int> id_counter(0);
+  std::atomic<int> aborted_after_destroy(0);
   std::vector<std::thread> threads;
   for (int i = 0; i < kThreads; ++i) {
     threads.emplace_back([&]() {
       for (int j = 0; j < kIters; ++j) {
-        std::atomic<bool> alive(true);
+        auto alive = std::make_shared<std::atomic<bool>>(true);
         auto lh = manager()->CreateHandle(
             TransactionID(++id_counter),
-            [&alive]() -> absl::Status {
-              EXPECT_TRUE(alive.load());
+            [alive, &aborted_after_destroy]() -> absl::Status {
+              if (!alive->load()) {
+                ++aborted_after_destroy;
+              }
               return absl::OkStatus();
             },
             TransactionPriority(1));
@@ -276,7 +296,7 @@ TEST_F(LockManagerTest, ConcurrentDestroyAndEnqueueLockDoesNotUseAfterFree) {
         // Intentionally destroy lh without calling UnlockAll() while other
         // threads race to EnqueueLock and TryAbortTransaction.
         lh.reset();
-        alive.store(false);
+        alive->store(false);
       }
     });
   }
@@ -284,14 +304,14 @@ TEST_F(LockManagerTest, ConcurrentDestroyAndEnqueueLockDoesNotUseAfterFree) {
     t.join();
   }
 
+  EXPECT_EQ(aborted_after_destroy.load(), 0);
+
   // Verify the lock manager is left with no stale active handle.
   std::unique_ptr<LockHandle> final_lh = manager()->CreateHandle(
       TransactionID(++id_counter), /*try_abort_fn=*/nullptr,
       TransactionPriority(1));
   final_lh->EnqueueLock(request());
   GOOGLESQL_EXPECT_OK(final_lh->Wait());
-
-  config::set_abort_current_transaction_probability(prev_prob);
 }
 
 }  // namespace

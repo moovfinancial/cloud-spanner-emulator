@@ -248,9 +248,10 @@ class Transaction {
   // Returns true if the transaction is in the given state.
   bool HasState(const backend::ReadWriteTransaction::State& state) const;
 
-  // Keeps the database alive while `transaction_` holds raw pointers into it
-  // (LockManager, Storage, QueryEngine, VersionedCatalog, ActionManager).
-  // Declared before `transaction_` so the transaction is destroyed first.
+  // Keeps the database alive while `transaction_` (read-write or read-only)
+  // holds raw pointers into it (LockManager, Storage, QueryEngine,
+  // VersionedCatalog, ActionManager). Declared before `transaction_` so the
+  // backend transaction is destroyed first.
   std::shared_ptr<Database> database_;
 
   // The underlying backend transaction.

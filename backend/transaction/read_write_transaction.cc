@@ -264,8 +264,9 @@ ReadWriteTransaction::ReadWriteTransaction(
       schema_(versioned_catalog_->GetLatestSchema()) {}
 
 ReadWriteTransaction::~ReadWriteTransaction() {
-  // Release any held lock before tearing down transaction state so LockManager
-  // cannot invoke TryAbort() on a partially-destroyed transaction.
+  // Release the lock before member destructors tear down `mu_`, `state_`, and
+  // `retry_state_`: a concurrent EnqueueLock holding LockManager::mu_ may
+  // still invoke TryAbort() until UnlockAll() completes.
   lock_handle_->UnlockAll();
 }
 

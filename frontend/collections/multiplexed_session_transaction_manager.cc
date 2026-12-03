@@ -109,6 +109,9 @@ MultiplexedSessionTransactionManager::ClearOldTransactionsLocked() {
 }
 
 void MultiplexedSessionTransactionManager::ClearOldTransactions() {
+  // Destroy evicted transactions after releasing `mu_` so their destructors
+  // (which release locks and may drop the last Database ref) do not run under
+  // the manager lock.
   std::vector<std::shared_ptr<Transaction>> deleted;
   {
     absl::MutexLock lock(mu_);
@@ -117,6 +120,7 @@ void MultiplexedSessionTransactionManager::ClearOldTransactions() {
 }
 
 void MultiplexedSessionTransactionManager::MaybeClearOldTransactions() {
+  // Destroy evicted transactions after releasing `mu_`.
   std::vector<std::shared_ptr<Transaction>> deleted;
   {
     absl::MutexLock lock(mu_);
