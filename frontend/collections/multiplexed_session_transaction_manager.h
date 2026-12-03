@@ -20,6 +20,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
@@ -95,12 +96,8 @@ class MultiplexedSessionTransactionManager {
   absl::Duration old_transaction_staleness_duration_;
   absl::Duration staleness_check_duration_;
 
-  // Evict a transaction from the current transactions map.
-  void RemoveFromCurrentTransactionsLocked(const std::string& database_uri,
-                                           backend::TransactionID txn_id)
-      ABSL_SHARED_LOCKS_REQUIRED(mu_);
-
-  void ClearOldTransactionsLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  std::vector<std::shared_ptr<Transaction>> ClearOldTransactionsLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 };
 }  // namespace frontend
 }  // namespace emulator

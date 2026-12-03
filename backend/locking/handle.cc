@@ -38,8 +38,15 @@ LockHandle::LockHandle(LockManager* manager, TransactionID tid,
       priority_(priority) {}
 
 LockHandle::~LockHandle() {
-  absl::MutexLock lock(mu_);
-  try_abort_transaction_fn_ = nullptr;
+  // Clear the abort callback before releasing the lock so no concurrent
+  // EnqueueLock can invoke it on an owner that is already tearing down.
+  {
+    absl::MutexLock lock(mu_);
+    try_abort_transaction_fn_ = nullptr;
+  }
+  // Release the lock before destroying this handle so LockManager never keeps
+  // a dangling active_handle_ pointer when an uncommitted transaction exits.
+  UnlockAll();
 }
 
 void LockHandle::EnqueueLock(const LockRequest& request) {

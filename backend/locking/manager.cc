@@ -103,8 +103,9 @@ void LockManager::EnqueueLock(LockHandle* handle, const LockRequest& request) {
 void LockManager::UnlockAll(LockHandle* handle) {
   absl::MutexLock lock(mu_);
 
-  // If the transaction does not hold the lock, there is nothing to do.
-  if (active_handle_ == nullptr || active_handle_->tid() != handle->tid()) {
+  // Compare by handle pointer so destroying another handle with a reused tid
+  // cannot release the current holder's lock.
+  if (active_handle_ != handle) {
     handle->Reset();
     return;
   }

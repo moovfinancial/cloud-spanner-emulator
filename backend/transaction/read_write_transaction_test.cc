@@ -197,6 +197,22 @@ TEST_F(ReadWriteTransactionTest, ReadEmptyDatabase) {
               IsOkAndHoldsRows({}));
 }
 
+TEST_F(ReadWriteTransactionTest, DestroyingActiveTransactionReleasesLock) {
+  {
+    auto txn1 = CreateReadWriteTransaction();
+    EXPECT_THAT(ReadAll(txn1.get(), {"int64_col", "string_col"}),
+                IsOkAndHoldsRows({}));
+    // Destroy txn1 without committing or rolling back.
+  }
+
+  // A subsequent transaction must acquire the lock cleanly without aborting or
+  // touching the destroyed transaction's LockHandle.
+  auto txn2 = CreateReadWriteTransaction();
+  EXPECT_THAT(ReadAll(txn2.get(), {"int64_col", "string_col"}),
+              IsOkAndHoldsRows({}));
+  GOOGLESQL_EXPECT_OK(txn2->Commit());
+}
+
 TEST_F(ReadWriteTransactionTest, ReadTableNotFound) {
   std::unique_ptr<backend::RowCursor> cursor;
   backend::ReadArg read_arg;
